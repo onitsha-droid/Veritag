@@ -1,3 +1,5 @@
+import { VeritagError } from "./errors.js";
+
 export interface BatchUnitInput {
   serial: string;
   secret: string;
@@ -15,8 +17,35 @@ export function parseBatchIngestion(rawInput: string): BatchUnitInput[] {
   if (!trimmed) return [];
 
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
-    const parsed = JSON.parse(trimmed);
-    const items = Array.isArray(parsed) ? parsed : (parsed.units ?? []);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new VeritagError(
+        "Invalid JSON in batch ingestion input",
+        "INGESTION_INVALID_JSON",
+        undefined,
+        err,
+      );
+    }
+
+    if (!parsed || typeof parsed !== "object") {
+      throw new VeritagError(
+        "JSON batch ingestion input must be an array or an object with a units array",
+        "INGESTION_INVALID_INPUT",
+      );
+    }
+
+    const items = Array.isArray(parsed)
+      ? parsed
+      : (parsed as { units?: unknown }).units;
+    if (!Array.isArray(items)) {
+      throw new VeritagError(
+        "JSON batch ingestion input must contain a units array",
+        "INGESTION_INVALID_INPUT",
+      );
+    }
+
     return items.map((item: Record<string, unknown>) => ({
       serial: String(item.serial ?? "").trim(),
       secret: String(item.secret ?? "").trim(),

@@ -3,7 +3,14 @@ import { sha256 } from "@veritag/sdk";
 import type pg from "pg";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { AlertService } from "../src/alerts.js";
-import { decodeRegistryEvent, type RawSorobanEvent } from "../src/decoder.js";
+import {
+  decodeAccountFactoryEvent,
+  decodeContractEvent,
+  decodePasskeyAccountEvent,
+  decodeRegistryEvent,
+  type ContractKind,
+  type RawSorobanEvent,
+} from "../src/decoder.js";
 import { createHealthServer, parseCliArgs } from "../src/index.js";
 import { IndexerPoller, type SorobanEventsProvider } from "../src/poller.js";
 import { InMemoryIndexerWriter, PostgresIndexerWriter } from "../src/writer.js";
@@ -647,5 +654,413 @@ describe("@veritag/indexer AlertService webhook dispatcher", () => {
       true,
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reports configured state, formats Telegram webhooks, and swallows fetch rejections", async () => {
+    const prevDiscord = process.env.DISCORD_WEBHOOK_URL;
+    const prevSlack = process.env.SLACK_WEBHOOK_URL;
+    const prevTelegram = process.env.TELEGRAM_WEBHOOK_URL;
+    const prevChatId = process.env.TELEGRAM_CHAT_ID;
+    delete process.env.DISCORD_WEBHOOK_URL;
+    delete process.env.SLACK_WEBHOOK_URL;
+    delete process.env.TELEGRAM_WEBHOOK_URL;
+    delete process.env.TELEGRAM_CHAT_ID;
+
+    try {
+      const unconfigured = new AlertService();
+      expect(unconfigured.configured).toBe(false);
+
+      const fetchMock = vi.fn(async () => ({ ok: true }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const telegramWithChat = new AlertService({
+        telegramUrl: "https://api.telegram.org/botTEST/sendMessage",
+        telegramChatId: "-100123456",
+        contractId: "CREGISTRY123",
+        network: "mainnet",
+      });
+      expect(telegramWithChat.configured).toBe(true);
+
+      await telegramWithChat.dispatchAlert(
+        {
+          type: "batch_recalled",
+          id: "tg-recall-1",
+          ledger: 700,
+          txHash: "tx-tg-1",
+          createdAt: "2026-02-01T00:00:00Z",
+          brand: "GBRAND",
+          batchId: "batch-tg",
+          reasonHash: "reason-tg",
+        },
+        { brandDomain: "medtech.io" },
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+      expect(url).toBe("https://api.telegram.org/botTEST/sendMessage");
+      const payload = JSON.parse(init.body as string) as Record<string, string>;
+      expect(payload.parse_mode).toBe("Markdown");
+      expect(payload.chat_id).toBe("-100123456");
+      expect(payload.text).toContain("https://stellar.expert/explorer/public/tx/tx-tg-1");
+      expect(payload.text).toContain("medtech.io");
+
+      // Without telegramChatId, chat_id is omitted
+      fetchMock.mockClear();
+      const telegramNoChat = new AlertService({
+        telegramUrl: "https://api.telegram.org/botTEST/sendMessage",
+      });
+      await telegramNoChat.dispatchAlert({
+        type: "unit_flagged",
+        id: "tg-flag-1",
+        ledger: 701,
+        txHash: "tx-tg-2",
+        createdAt: "2026-02-01T01:00:00Z",
+        unitId: "unit-tg",
+        reasonHash: "flag-tg",
+      });
+      const noChatPayload = JSON.parse(
+        (fetchMock.mock.calls[0]! as unknown as [string, RequestInit])[1].body as string,
+      ) as Record<string, string>;
+      expect(noChatPayload.chat_id).toBeUndefined();
+      expect(noChatPayload.text).toContain("Unit Flagged");
+
+      // Fetch rejection is caught and logged without throwing
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new Error("network down");
+        }),
+      );
+      await expect(
+        telegramWithChat.dispatchAlert({
+          type: "unit_flagged",
+          id: "tg-flag-err",
+          ledger: 702,
+          txHash: "tx-tg-3",
+          createdAt: "2026-02-01T02:00:00Z",
+          unitId: "unit-tg-err",
+          reasonHash: "flag-err",
+        }),
+      ).resolves.toBeUndefined();
+      expect(errorSpy).toHaveBeenCalled();
+      errorSpy.mockRestore();
+    } finally {
+      vi.unstubAllGlobals();
+      if (prevDiscord !== undefined) process.env.DISCORD_WEBHOOK_URL = prevDiscord;
+      if (prevSlack !== undefined) process.env.SLACK_WEBHOOK_URL = prevSlack;
+      if (prevTelegram !== undefined) process.env.TELEGRAM_WEBHOOK_URL = prevTelegram;
+      if (prevChatId !== undefined) process.env.TELEGRAM_CHAT_ID = prevChatId;
+    }
+  });
+});
+
+describe("@veritag/indexer multi-contract decoders, cursor fallback, and Postgres error paths", () => {
+  it("decodes AccountFactory and PasskeyAccount events and routes via decodeContractEvent", () => {
+    const walletAddr = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    const recoveryAddr = Keypair.random().publicKey();
+    const salt = sha256("SALT-1");
+    const cred1 = sha256("CRED-1");
+    const cred2 = sha256("CRED-2");
+
+    // AccountFactory: account_deployed & AccountDeployed
+    const factoryRaw: RawSorobanEvent = {
+      id: "af-1",
+      ledger: 300,
+      txHash: "tx-af-1",
+      contractId: "CFACTORY",
+      topic: [scSym("account_deployed"), scAddr(walletAddr)],
+      value: scMap([
+        ["account", scAddr(walletAddr)],
+        ["salt", scBytes32(salt)],
+        ["credential_id", scBytes32(cred1)],
+      ]),
+    };
+    const afDecoded = decodeAccountFactoryEvent(factoryRaw);
+    expect(afDecoded).toMatchObject({
+      type: "account_deployed",
+      account: walletAddr,
+      salt: salt.toString("hex"),
+      credentialId: cred1.toString("hex"),
+      contractId: "CFACTORY",
+    });
+
+    const afPascal = decodeAccountFactoryEvent({
+      ...factoryRaw,
+      id: "af-2",
+      topic: [scSym("AccountDeployed"), scAddr(walletAddr)],
+      value: scMap([]),
+    });
+    expect(afPascal).toMatchObject({ type: "account_deployed", account: walletAddr });
+
+    expect(
+      decodeAccountFactoryEvent({
+        ...factoryRaw,
+        topic: [],
+      }),
+    ).toBeNull();
+    expect(
+      decodeAccountFactoryEvent({
+        ...factoryRaw,
+        topic: [scSym("account_deployed")],
+        value: scMap([]),
+      }),
+    ).toBeNull();
+    expect(
+      decodeAccountFactoryEvent({
+        ...factoryRaw,
+        topic: [scSym("unknown_factory_event")],
+      }),
+    ).toBeNull();
+
+    // PasskeyAccount: passkey_added, passkey_removed, passkey_rotated, recovery_updated
+    const added = decodePasskeyAccountEvent({
+      id: "pk-1",
+      ledger: 301,
+      txHash: "tx-pk-1",
+      contractId: walletAddr,
+      topic: [scSym("passkey_added"), scBytes32(cred1)],
+      value: scMap([["credential_id", scBytes32(cred1)]]),
+    });
+    expect(added).toMatchObject({
+      type: "passkey_added",
+      account: walletAddr,
+      credentialId: cred1.toString("hex"),
+    });
+
+    const removed = decodePasskeyAccountEvent({
+      id: "pk-2",
+      ledger: 302,
+      txHash: "tx-pk-2",
+      contractId: walletAddr,
+      topic: [scSym("PasskeyRemoved"), scBytes32(cred1)],
+      value: scMap([]),
+    });
+    expect(removed).toMatchObject({
+      type: "passkey_removed",
+      account: walletAddr,
+      credentialId: cred1.toString("hex"),
+    });
+
+    const rotated = decodePasskeyAccountEvent({
+      id: "pk-3",
+      ledger: 303,
+      txHash: "tx-pk-3",
+      contractId: walletAddr,
+      topic: [scSym("passkey_rotated")],
+      value: scMap([
+        ["old_credential_id", scBytes32(cred1)],
+        ["new_credential_id", scBytes32(cred2)],
+      ]),
+    });
+    expect(rotated).toMatchObject({
+      type: "passkey_rotated",
+      account: walletAddr,
+      oldCredentialId: cred1.toString("hex"),
+      newCredentialId: cred2.toString("hex"),
+    });
+
+    const recovery = decodePasskeyAccountEvent({
+      id: "pk-4",
+      ledger: 304,
+      txHash: "tx-pk-4",
+      contractId: walletAddr,
+      topic: [scSym("RecoveryUpdated")],
+      value: scMap([["recovery", scAddr(recoveryAddr)]]),
+    });
+    expect(recovery).toMatchObject({
+      type: "recovery_updated",
+      account: walletAddr,
+      recovery: recoveryAddr,
+    });
+
+    expect(
+      decodePasskeyAccountEvent({
+        id: "pk-empty",
+        ledger: 305,
+        txHash: "tx-pk-5",
+        topic: [],
+        value: scMap([]),
+      }),
+    ).toBeNull();
+    expect(
+      decodePasskeyAccountEvent({
+        id: "pk-unknown",
+        ledger: 306,
+        txHash: "tx-pk-6",
+        topic: [scSym("something_else")],
+        value: scMap([]),
+      }),
+    ).toBeNull();
+
+    // decodeContractEvent routing with contractKinds
+    const contractKinds = new Map<string, ContractKind>([
+      ["CREGISTRY", "registry"],
+      ["CFACTORY", "account_factory"],
+      [walletAddr, "passkey_account"],
+    ]);
+
+    expect(decodeContractEvent(factoryRaw, contractKinds)?.type).toBe("account_deployed");
+    expect(
+      decodeContractEvent(
+        {
+          id: "pk-route",
+          ledger: 307,
+          txHash: "tx-pk-7",
+          contractId: walletAddr,
+          topic: [scSym("PasskeyAdded"), scBytes32(cred1)],
+          value: scMap([]),
+        },
+        contractKinds,
+      )?.type,
+    ).toBe("passkey_added");
+
+    const regRaw: RawSorobanEvent = {
+      id: "reg-route",
+      ledger: 308,
+      txHash: "tx-reg-8",
+      contractId: "CREGISTRY",
+      topic: [scSym("brand_verified"), scAddr(recoveryAddr)],
+      value: scMap([]),
+    };
+    expect(decodeContractEvent(regRaw, contractKinds)?.type).toBe("brand_verified");
+
+    // Mismatched contract kind returns null instead of falling through
+    expect(
+      decodeContractEvent({ ...regRaw, contractId: "CFACTORY" }, contractKinds),
+    ).toBeNull();
+
+    // Fallback when contractKinds is not provided
+    expect(decodeContractEvent(factoryRaw)?.type).toBe("account_deployed");
+    expect(decodeContractEvent(regRaw)?.type).toBe("brand_verified");
+  });
+
+  it("falls back to startLedger when RPC cursor expires and dynamically watches deployed wallets", async () => {
+    const writer = new InMemoryIndexerWriter();
+    await writer.saveCursor({ lastLedger: 42, lastCursor: "expired-cursor-token" });
+
+    const walletAddr = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    const deployedRaw: RawSorobanEvent = {
+      id: "af-deploy-1",
+      ledger: 45,
+      txHash: "tx-deploy-1",
+      contractId: "CFACTORY",
+      topic: [scSym("account_deployed"), scAddr(walletAddr)],
+      value: scMap([["account", scAddr(walletAddr)]]),
+    };
+
+    const calls: Array<{ cursor?: string; startLedger?: number; contractIds?: string[] }> = [];
+    const provider: SorobanEventsProvider = {
+      async fetchEvents(params) {
+        calls.push({
+          cursor: params.cursor,
+          startLedger: params.startLedger,
+          contractIds: params.contractIds,
+        });
+        if (calls.length === 1) {
+          throw new Error("cursor not found / expired");
+        }
+        return {
+          latestLedger: 50,
+          cursor: "fresh-cursor-50",
+          events: calls.length === 2 ? [deployedRaw] : [],
+        };
+      },
+    };
+
+    const poller = new IndexerPoller({
+      contractId: "CREGISTRY",
+      contracts: [{ id: "CFACTORY", kind: "account_factory" }],
+      provider,
+      writer,
+      confirmationLedgers: 2,
+    });
+
+    const result = await poller.pollOnce();
+    expect(result.fetched).toBe(1);
+    expect(result.applied).toBe(1);
+    expect(calls[0]?.cursor).toBe("expired-cursor-token");
+    expect(calls[1]?.cursor).toBeUndefined();
+    expect(calls[1]?.startLedger).toBe(42);
+
+    // Subsequent poll includes the newly deployed passkey wallet
+    await poller.pollOnce();
+    expect(calls[2]?.contractIds).toContain(walletAddr);
+
+    // backfillRange validation & pagination
+    await expect(poller.backfillRange(0, 10)).rejects.toThrow("Invalid backfill ledger range");
+    await expect(poller.backfillRange(20, 10)).rejects.toThrow("Invalid backfill ledger range");
+    const backfill = await poller.backfillRange(10, 20);
+    expect(backfill).toEqual({ pages: 1, fetched: 0, applied: 0 });
+  });
+
+  it("rolls back Postgres transactions on SQL failure and supports finalizeEventsUpTo and getRawEventsInLedgerRange", async () => {
+    const queries: Array<{ sql: string; params?: unknown[] }> = [];
+    let released = false;
+    const failingClient = {
+      query: async (sql: string, params?: unknown[]) => {
+        queries.push({ sql: sql.trim(), params });
+        if (sql.includes("INSERT INTO raw_events")) {
+          throw new Error("simulated SQL constraint failure");
+        }
+        return { rowCount: 1, rows: [] };
+      },
+      release: () => {
+        released = true;
+      },
+    };
+
+    const poolQueries: Array<{ sql: string; params?: unknown[] }> = [];
+    const mockPool = {
+      connect: async () => failingClient,
+      query: async (sql: string, params?: unknown[]) => {
+        poolQueries.push({ sql: sql.trim(), params });
+        if (sql.includes("UPDATE unit_events")) {
+          return { rowCount: 3, rows: [] };
+        }
+        if (sql.includes("SELECT id, contract_id, type, ledger FROM raw_events")) {
+          return {
+            rowCount: 1,
+            rows: [{ id: "ev-1", contract_id: "C1", type: "brand_verified", ledger: 150 }],
+          };
+        }
+        return { rowCount: null, rows: [] };
+      },
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const pgWriter = new PostgresIndexerWriter(mockPool);
+
+    await expect(
+      pgWriter.applyEvent(
+        {
+          type: "brand_verified",
+          id: "err-ev-1",
+          ledger: 100,
+          txHash: "tx-err",
+          createdAt: "2026-01-01T00:00:00Z",
+          brand: Keypair.random().publicKey(),
+        },
+        true,
+      ),
+    ).rejects.toThrow("simulated SQL constraint failure");
+
+    expect(queries.map((q) => q.sql)).toContain("BEGIN");
+    expect(queries.map((q) => q.sql)).toContain("ROLLBACK");
+    expect(released).toBe(true);
+
+    const finalizedCount = await pgWriter.finalizeEventsUpTo(200, 100);
+    expect(finalizedCount).toBe(3);
+    expect(poolQueries.some((q) => q.sql.includes("UPDATE unit_events SET finalized = TRUE"))).toBe(
+      true,
+    );
+    expect(poolQueries.some((q) => q.sql.includes("UPDATE raw_events SET finalized = TRUE"))).toBe(
+      true,
+    );
+
+    const rawEvents = await pgWriter.getRawEventsInLedgerRange(100, 200);
+    expect(rawEvents).toEqual([
+      { id: "ev-1", contract_id: "C1", type: "brand_verified", ledger: 150 },
+    ]);
   });
 });
